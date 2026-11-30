@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 from datetime import date as date_type
 from decimal import Decimal, ROUND_HALF_UP
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,8 @@ from app.models.position import Position
 from app.portfolio.valuation import build_portfolio_valuation
 
 DEFAULT_BENCHMARK_CODE = "000300.SH"
+DEFAULT_EQUITY_HISTORY_PAGE_SIZE = 10
+MAX_EQUITY_HISTORY_PAGE_SIZE = 100
 RETURN_QUANT = Decimal("0.00000001")
 MONEY_QUANT = Decimal("0.0001")
 BENCHMARK_QUANT = Decimal("0.000001")
@@ -420,6 +423,56 @@ async def get_latest_performance_summary(
         }
 
 
+def _build_equity_snapshot_filters(
+    *,
+    account_id: UUID,
+    benchmark_code: str,
+    start_date: date_type | None,
+    end_date: date_type | None,
+) -> list[object]:
+    """构建账户净值快照查询条件。
+
+    Args:
+        account_id: 账户 ID。
+        benchmark_code: 基准指数代码。
+        start_date: 查询开始日期。
+        end_date: 查询结束日期。
+
+    Returns:
+        SQLAlchemy 查询条件列表。
+    """
+    filters = [
+        AccountEquitySnapshot.account_id == account_id,
+        AccountEquitySnapshot.benchmark_code == benchmark_code,
+    ]
+    if start_date is not None:
+        filters.append(AccountEquitySnapshot.snapshot_date >= start_date)
+    if end_date is not None:
+        filters.append(AccountEquitySnapshot.snapshot_date <= end_date)
+    return filters
+
+
+def _serialize_equity_curve_item(snapshot: AccountEquitySnapshot) -> dict[str, object]:
+    """将账户净值快照转换为净值曲线条目。
+
+    Args:
+        snapshot: 账户净值快照。
+
+    Returns:
+        净值曲线条目。
+    """
+    return {
+        "snapshot_date": snapshot.snapshot_date.isoformat(),
+        "daily_return": _to_float(snapshot.daily_return),
+        "cumulative_return": _to_float(snapshot.cumulative_return),
+        "benchmark_close": _to_float(snapshot.benchmark_close),
+        "benchmark_daily_return": _to_float(snapshot.benchmark_daily_return),
+        "benchmark_cumulative_return": _to_float(snapshot.benchmark_cumulative_return),
+        "excess_return": _to_float(snapshot.excess_return),
+        "max_drawdown": _to_float(snapshot.max_drawdown),
+    }
+
+
 async def get_equity_curve(
     *,
     user_id: int,
@@ -444,30 +497,88 @@ async def get_equity_curve(
         if account is None:
             return {"benchmark_code": benchmark_code, "items": []}
 
-        stmt = select(AccountEquitySnapshot).where(
-            AccountEquitySnapshot.account_id == account.account_id,
-            AccountEquitySnapshot.benchmark_code == benchmark_code,
+        filters = _build_equity_snapshot_filters(
+            account_id=account.account_id,
+            benchmark_code=benchmark_code,
+            start_date=start_date,
+            end_date=end_date,
         )
-        if start_date is not None:
-            stmt = stmt.where(AccountEquitySnapshot.snapshot_date >= start_date)
-        if end_date is not None:
-            stmt = stmt.where(AccountEquitySnapshot.snapshot_date <= end_date)
-
-        result = await db.execute(stmt.order_by(AccountEquitySnapshot.snapshot_date.asc()))
+        result = await db.execute(
+            select(AccountEquitySnapshot)
+            .where(*filters)
+            .order_by(AccountEquitySnapshot.snapshot_date.asc())
+        )
         snapshots = result.scalars().all()
         return {
             "benchmark_code": benchmark_code,
-            "items": [
-                {
-                    "snapshot_date": snapshot.snapshot_date.isoformat(),
-                    "daily_return": _to_float(snapshot.daily_return),
-                    "cumulative_return": _to_float(snapshot.cumulative_return),
-                    "benchmark_close": _to_float(snapshot.benchmark_close),
-                    "benchmark_daily_return": _to_float(snapshot.benchmark_daily_return),
-                    "benchmark_cumulative_return": _to_float(snapshot.benchmark_cumulative_return),
-                    "excess_return": _to_float(snapshot.excess_return),
-                    "max_drawdown": _to_float(snapshot.max_drawdown),
-                }
-                for snapshot in snapshots
-            ],
+            "items": [_serialize_equity_curve_item(snapshot) for snapshot in snapshots],
+        }
+
+
+async def get_equity_curve_history(
+    *,
+    user_id: int,
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    start_date: date_type | None = None,
+    end_date: date_type | None = None,
+    page: int = 1,
+    page_size: int = DEFAULT_EQUITY_HISTORY_PAGE_SIZE,
+) -> dict[str, object]:
+    """分页查询当前用户历史账户净值快照。
+
+    Args:
+        user_id: 当前用户 ID。
+        benchmark_code: 基准指数代码。
+        start_date: 查询开始日期。
+        end_date: 查询结束日期。
+        page: 页码，从 1 开始。
+        page_size: 每页快照数量。
+
+    Returns:
+        按日期倒序排列的当前页快照、总条数和分页参数。
+
+    Raises:
+        ValueError: 页码或每页数量超出允许范围。
+    """
+    if page < 1:
+        raise ValueError("page must be greater than or equal to 1")
+    if page_size < 1 or page_size > MAX_EQUITY_HISTORY_PAGE_SIZE:
+        raise ValueError(f"page_size must be between 1 and {MAX_EQUITY_HISTORY_PAGE_SIZE}")
+
+    async with database_module.AsyncSessionLocal() as db:
+        account_result = await db.execute(select(Account).where(Account.user_id == user_id))
+        account = account_result.scalar_one_or_none()
+        if account is None:
+            return {
+                "benchmark_code": benchmark_code,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            }
+
+        filters = _build_equity_snapshot_filters(
+            account_id=account.account_id,
+            benchmark_code=benchmark_code,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        total_result = await db.execute(
+            select(func.count()).select_from(AccountEquitySnapshot).where(*filters)
+        )
+        total = int(total_result.scalar_one() or 0)
+        result = await db.execute(
+            select(AccountEquitySnapshot)
+            .where(*filters)
+            .order_by(AccountEquitySnapshot.snapshot_date.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        snapshots = result.scalars().all()
+        return {
+            "benchmark_code": benchmark_code,
+            "items": [_serialize_equity_curve_item(snapshot) for snapshot in snapshots],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
         }

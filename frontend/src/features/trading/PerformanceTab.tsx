@@ -1,10 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Col, Empty, Row, Spin, Statistic, Table, theme } from 'antd';
+import dayjs from 'dayjs';
 import { SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useFeedback } from '../../hooks/useFeedback';
 
-import { EquityCurveItem, EquityCurveResponse, PerformanceSummary, performanceApi } from '../../api/performance';
+import {
+  EquityCurveItem,
+  EquityCurveResponse,
+  EquityHistoryResponse,
+  PerformanceSummary,
+  performanceApi,
+} from '../../api/performance';
 import { echarts, type ECharts } from '../market/echartsCore';
 
 const formatPercent = (value: number | null | undefined) => {
@@ -31,13 +38,20 @@ export const PerformanceTab: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [summary, setSummary] = useState<PerformanceSummary | null>(null);
   const [curve, setCurve] = useState<EquityCurveResponse | null>(null);
+  const [history, setHistory] = useState<EquityHistoryResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(10);
 
   const loadPerformance = useCallback(async () => {
     setLoading(true);
     try {
       const [summaryRes, curveRes] = await Promise.all([
         performanceApi.getSummary(),
-        performanceApi.getEquityCurve(),
+        // 曲线图默认展示近半年数据。
+        performanceApi.getEquityCurve({
+          start_date: dayjs().subtract(6, 'month').format('YYYY-MM-DD'),
+        }),
       ]);
       setSummary(summaryRes);
       setCurve(curveRes);
@@ -49,9 +63,24 @@ export const PerformanceTab: React.FC = () => {
     }
   }, [message, t]);
 
+  const loadHistory = useCallback(async (page: number, pageSize: number) => {
+    setHistoryLoading(true);
+    try {
+      setHistory(await performanceApi.getHistory({ page, page_size: pageSize }));
+    } catch (error) {
+      console.error('Failed to load performance history:', error);
+      message.error(t('trading_center.performance.load_failed'));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [message, t]);
+
   useEffect(() => {
+    setHistoryPage(1);
+    setHistoryPageSize(10);
     void loadPerformance();
-  }, [loadPerformance]);
+    void loadHistory(1, 10);
+  }, [loadHistory, loadPerformance]);
 
   useEffect(() => {
     if (!chartRef.current || !curve?.items.length) {
@@ -163,12 +192,20 @@ export const PerformanceTab: React.FC = () => {
   ];
 
   const items: EquityCurveItem[] = curve?.items ?? [];
+  const historyItems: EquityCurveItem[] = history?.items ?? [];
 
   return (
     <Spin spinning={loading}>
       <div className="flex flex-col gap-6">
         <div className="flex justify-end">
-          <Button icon={<SyncOutlined />} loading={loading} onClick={() => loadPerformance()}>
+          <Button
+            icon={<SyncOutlined />}
+            loading={loading}
+            onClick={() => {
+              void loadPerformance();
+              void loadHistory(historyPage, historyPageSize);
+            }}
+          >
             {t('trading_center.refresh')}
           </Button>
         </div>
@@ -238,9 +275,22 @@ export const PerformanceTab: React.FC = () => {
         <Card title={t('trading_center.performance.history_title')} variant="borderless" styles={{ body: { padding: 0 } }}>
           <Table
             columns={columns}
-            dataSource={items}
+            dataSource={historyItems}
             rowKey="snapshot_date"
-            pagination={{ pageSize: 10 }}
+            loading={historyLoading}
+            pagination={{
+              current: historyPage,
+              pageSize: historyPageSize,
+              total: history?.total ?? 0,
+              showSizeChanger: true,
+            }}
+            onChange={(pagination) => {
+              const nextPage = pagination.current ?? 1;
+              const nextPageSize = pagination.pageSize ?? 10;
+              setHistoryPage(nextPage);
+              setHistoryPageSize(nextPageSize);
+              void loadHistory(nextPage, nextPageSize);
+            }}
             scroll={{ x: 900 }}
           />
         </Card>
