@@ -871,6 +871,12 @@
       "history_title": "历史快照",
       "account_curve": "账户累计收益",
       "benchmark_curve": "{{benchmark}} 累计收益",
+      "range": {
+        "last_month": "近1个月",
+        "last_3_months": "近3个月",
+        "last_6_months": "近6个月",
+        "last_year": "近1年"
+      },
       "columns": {
         "date": "日期",
         "daily_return": "日收益",
