@@ -24,9 +24,31 @@ export interface EquityCurveItem {
   max_drawdown: number | null;
 }
 
+export interface EquityCurveQuery {
+  benchmark_code?: string;
+  start_date?: string;
+  end_date?: string;
+}
+
 export interface EquityCurveResponse {
   benchmark_code: string;
   items: EquityCurveItem[];
+}
+
+export interface EquityHistoryQuery {
+  benchmark_code?: string;
+  start_date?: string;
+  end_date?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface EquityHistoryResponse {
+  benchmark_code: string;
+  items: EquityCurveItem[];
+  total: number;
+  page: number;
+  page_size: number;
 }
 
 export const performanceApi = {
@@ -34,7 +56,11 @@ export const performanceApi = {
     return apiClient.get<PerformanceSummary>('/performance/summary');
   },
 
-  getEquityCurve: async () => {
-    return apiClient.get<EquityCurveResponse>('/performance/equity-curve');
+  getEquityCurve: async (params: EquityCurveQuery = {}) => {
+    return apiClient.get<EquityCurveResponse>('/performance/equity-curve', { params });
+  },
+
+  getHistory: async (params: EquityHistoryQuery = {}) => {
+    return apiClient.get<EquityHistoryResponse>('/performance/history', { params });
   },
 };
