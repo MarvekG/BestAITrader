@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Card, Col, Empty, Row, Spin, Statistic, Table, theme } from 'antd';
-import dayjs from 'dayjs';
+import { Button, Card, Col, DatePicker, Empty, Row, Spin, Statistic, Table, theme } from 'antd';
+import dayjs, { type Dayjs } from 'dayjs';
 import { SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useFeedback } from '../../hooks/useFeedback';
@@ -36,30 +36,42 @@ export const PerformanceTab: React.FC = () => {
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<ECharts | null>(null);
   const [loading, setLoading] = useState(false);
+  const [curveLoading, setCurveLoading] = useState(false);
   const [summary, setSummary] = useState<PerformanceSummary | null>(null);
   const [curve, setCurve] = useState<EquityCurveResponse | null>(null);
+  const [curveRange, setCurveRange] = useState<[Dayjs, Dayjs]>([
+    dayjs().subtract(6, 'month'),
+    dayjs(),
+  ]);
   const [history, setHistory] = useState<EquityHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyPageSize, setHistoryPageSize] = useState(10);
 
-  const loadPerformance = useCallback(async () => {
+  const loadSummary = useCallback(async () => {
     setLoading(true);
     try {
-      const [summaryRes, curveRes] = await Promise.all([
-        performanceApi.getSummary(),
-        // 曲线图默认展示近半年数据。
-        performanceApi.getEquityCurve({
-          start_date: dayjs().subtract(6, 'month').format('YYYY-MM-DD'),
-        }),
-      ]);
-      setSummary(summaryRes);
-      setCurve(curveRes);
+      setSummary(await performanceApi.getSummary());
     } catch (error) {
-      console.error('Failed to load performance data:', error);
+      console.error('Failed to load performance summary:', error);
       message.error(t('trading_center.performance.load_failed'));
     } finally {
       setLoading(false);
+    }
+  }, [message, t]);
+
+  const loadCurve = useCallback(async (range: [Dayjs, Dayjs]) => {
+    setCurveLoading(true);
+    try {
+      setCurve(await performanceApi.getEquityCurve({
+        start_date: range[0].format('YYYY-MM-DD'),
+        end_date: range[1].format('YYYY-MM-DD'),
+      }));
+    } catch (error) {
+      console.error('Failed to load performance curve:', error);
+      message.error(t('trading_center.performance.load_failed'));
+    } finally {
+      setCurveLoading(false);
     }
   }, [message, t]);
 
@@ -78,9 +90,13 @@ export const PerformanceTab: React.FC = () => {
   useEffect(() => {
     setHistoryPage(1);
     setHistoryPageSize(10);
-    void loadPerformance();
+    void loadSummary();
     void loadHistory(1, 10);
-  }, [loadHistory, loadPerformance]);
+  }, [loadHistory, loadSummary]);
+
+  useEffect(() => {
+    void loadCurve(curveRange);
+  }, [curveRange, loadCurve]);
 
   useEffect(() => {
     if (!chartRef.current || !curve?.items.length) {
@@ -107,7 +123,7 @@ export const PerformanceTab: React.FC = () => {
         ],
         textStyle: { color: token.colorText },
       },
-      grid: { left: 48, right: 24, top: 48, bottom: 40 },
+      grid: { left: 48, right: 24, top: 48, bottom: 68 },
       xAxis: {
         type: 'category',
         boundaryGap: false,
@@ -122,6 +138,20 @@ export const PerformanceTab: React.FC = () => {
         },
         splitLine: { lineStyle: { color: token.colorBorderSecondary } },
       },
+      dataZoom: [
+        { type: 'inside', start: 0, end: 100 },
+        {
+          type: 'slider',
+          height: 20,
+          bottom: 8,
+          start: 0,
+          end: 100,
+          borderColor: token.colorBorderSecondary,
+          fillerColor: token.colorPrimaryBg,
+          handleStyle: { color: token.colorPrimary },
+          textStyle: { color: token.colorTextSecondary },
+        },
+      ],
       series: [
         {
           name: t('trading_center.performance.account_curve'),
@@ -146,7 +176,15 @@ export const PerformanceTab: React.FC = () => {
     return () => {
       window.removeEventListener('resize', handleResize);
     };
-  }, [curve, t, token.colorBorderSecondary, token.colorText, token.colorTextSecondary]);
+  }, [
+    curve,
+    t,
+    token.colorBorderSecondary,
+    token.colorPrimary,
+    token.colorPrimaryBg,
+    token.colorText,
+    token.colorTextSecondary,
+  ]);
 
   useEffect(() => () => {
     chartInstance.current?.dispose();
@@ -193,6 +231,12 @@ export const PerformanceTab: React.FC = () => {
 
   const items: EquityCurveItem[] = curve?.items ?? [];
   const historyItems: EquityCurveItem[] = history?.items ?? [];
+  const rangePresets: { label: string; value: [Dayjs, Dayjs] }[] = [
+    { label: t('trading_center.performance.range.last_month'), value: [dayjs().subtract(1, 'month'), dayjs()] },
+    { label: t('trading_center.performance.range.last_3_months'), value: [dayjs().subtract(3, 'month'), dayjs()] },
+    { label: t('trading_center.performance.range.last_6_months'), value: [dayjs().subtract(6, 'month'), dayjs()] },
+    { label: t('trading_center.performance.range.last_year'), value: [dayjs().subtract(1, 'year'), dayjs()] },
+  ];
 
   return (
     <Spin spinning={loading}>
@@ -200,9 +244,10 @@ export const PerformanceTab: React.FC = () => {
         <div className="flex justify-end">
           <Button
             icon={<SyncOutlined />}
-            loading={loading}
+            loading={loading || curveLoading}
             onClick={() => {
-              void loadPerformance();
+              void loadSummary();
+              void loadCurve(curveRange);
               void loadHistory(historyPage, historyPageSize);
             }}
           >
@@ -264,12 +309,33 @@ export const PerformanceTab: React.FC = () => {
           </Col>
         </Row>
 
-        <Card title={t('trading_center.performance.curve_title')} variant="borderless">
-          {items.length > 0 ? (
-            <div ref={chartRef} style={{ height: 360, width: '100%' }} />
-          ) : (
-            <Empty description={t('trading_center.performance.empty')} />
+        <Card
+          title={t('trading_center.performance.curve_title')}
+          variant="borderless"
+          extra={(
+            <DatePicker.RangePicker
+              size="small"
+              value={curveRange}
+              allowClear={false}
+              format="YYYY-MM-DD"
+              presets={rangePresets}
+              disabledDate={(current) => current.isAfter(dayjs(), 'day')}
+              onChange={(dates) => {
+                if (!dates?.[0] || !dates[1]) {
+                  return;
+                }
+                setCurveRange([dates[0], dates[1]]);
+              }}
+            />
           )}
+        >
+          <Spin spinning={curveLoading}>
+            {items.length > 0 ? (
+              <div ref={chartRef} style={{ height: 360, width: '100%' }} />
+            ) : (
+              <Empty description={t('trading_center.performance.empty')} />
+            )}
+          </Spin>
         </Card>
 
         <Card title={t('trading_center.performance.history_title')} variant="borderless" styles={{ body: { padding: 0 } }}>
