@@ -606,7 +606,7 @@ async def test_akshare_index_daily_persists_standard_index_code():
 
 @pytest.mark.asyncio
 async def test_akshare_block_trade_normalizes_source_units():
-    """AKShare 大宗交易原始股数、元和比例应换算为库表约定单位。"""
+    """AKShare 大宗交易原始股数、元和比例应换算为库表约定单位并过滤目标股票。"""
     ingestor = AkshareIngestor.__new__(AkshareIngestor)
     ingestor.source = "akshare"
     ingestor.ingestion_service = Mock()
@@ -622,7 +622,17 @@ async def test_akshare_block_trade_normalizes_source_units():
                 "成交额": 1283900,
                 "买方营业部": "买方",
                 "卖方营业部": "卖方",
-            }
+            },
+            {
+                "交易日期": "2026-06-18",
+                "证券代码": "600938",
+                "成交价": 30.0,
+                "折溢率": 0.0,
+                "成交量": 50000,
+                "成交额": 150000,
+                "买方营业部": "其他买方",
+                "卖方营业部": "其他卖方",
+            },
         ]
     )
     ingestor._run_in_executor = AsyncMock(return_value=source_df)
@@ -635,9 +645,129 @@ async def test_akshare_block_trade_normalizes_source_units():
 
     written_df = ingestor.ingestion_service.write_dataframe.await_args.args[1]
     assert result["success"] is True
+    assert result["count"] == 1
+    assert len(written_df) == 1
+    assert written_df.iloc[0]["stock_code"] == "000001.SZ"
     assert written_df.iloc[0]["volume"] == pytest.approx(30.21)
     assert written_df.iloc[0]["amount"] == pytest.approx(128.39)
     assert written_df.iloc[0]["premium_rate"] == pytest.approx(-5.3452)
+
+
+@pytest.mark.asyncio
+async def test_akshare_margin_filters_target_stock():
+    """AKShare 融资融券全市场数据应按目标股票过滤后再写入并返回。"""
+    ingestor = AkshareIngestor.__new__(AkshareIngestor)
+    ingestor.source = "akshare"
+    ingestor.ingestion_service = Mock()
+    ingestor.ingestion_service.write_dataframe = AsyncMock(return_value=True)
+    source_df = pd.DataFrame(
+        [
+            {
+                "信用交易日期": "20261228",
+                "标的证券代码": "600938",
+                "标的证券简称": "中国海油",
+                "融资余额": 1000000,
+                "融资买入额": 200000,
+                "融资偿还额": 150000,
+                "融券余量": 1000,
+                "融券卖出量": 100,
+                "融券偿还量": 50,
+            },
+            {
+                "信用交易日期": "20261228",
+                "标的证券代码": "600519",
+                "标的证券简称": "贵州茅台",
+                "融资余额": 2000000,
+                "融资买入额": 300000,
+                "融资偿还额": 250000,
+                "融券余量": 2000,
+                "融券卖出量": 200,
+                "融券偿还量": 100,
+            },
+        ]
+    )
+    ingestor._run_in_executor = AsyncMock(return_value=source_df)
+
+    result = await ingestor.fetch_and_ingest_stock_margin_data("600938.SH")
+
+    written_df = ingestor.ingestion_service.write_dataframe.await_args.args[1]
+    assert result["success"] is True
+    assert result["count"] == 1
+    assert len(result["data"]) == 1
+    assert result["data"][0]["stock_code"] == "600938.SH"
+    assert len(written_df) == 1
+    assert written_df.iloc[0]["stock_code"] == "600938.SH"
+
+
+@pytest.mark.asyncio
+async def test_akshare_margin_returns_empty_without_writing_when_stock_not_found():
+    """AKShare 融资融券全市场数据不含目标股票时不写入数据库。"""
+    ingestor = AkshareIngestor.__new__(AkshareIngestor)
+    ingestor.source = "akshare"
+    ingestor.ingestion_service = Mock()
+    ingestor.ingestion_service.write_dataframe = AsyncMock(return_value=True)
+    source_df = pd.DataFrame(
+        [
+            {
+                "信用交易日期": "20261228",
+                "标的证券代码": "600519",
+                "标的证券简称": "贵州茅台",
+                "融资余额": 2000000,
+                "融资买入额": 300000,
+                "融资偿还额": 250000,
+                "融券余量": 2000,
+                "融券卖出量": 200,
+                "融券偿还量": 100,
+            }
+        ]
+    )
+    ingestor._run_in_executor = AsyncMock(return_value=source_df)
+
+    result = await ingestor.fetch_and_ingest_stock_margin_data("600938.SH")
+
+    assert result == {"success": True, "data": [], "count": 0}
+    ingestor.ingestion_service.write_dataframe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_akshare_block_trade_without_stock_code_keeps_market_data():
+    """AKShare 大宗交易未传股票代码时保留全市场采集行为。"""
+    ingestor = AkshareIngestor.__new__(AkshareIngestor)
+    ingestor.source = "akshare"
+    ingestor.ingestion_service = Mock()
+    ingestor.ingestion_service.write_dataframe = AsyncMock(return_value=True)
+    source_df = pd.DataFrame(
+        [
+            {
+                "交易日期": "2026-06-18",
+                "证券代码": "000001",
+                "成交价": 10.5,
+                "折溢率": 0.0,
+                "成交量": 10000,
+                "成交额": 105000,
+                "买方营业部": "买方一",
+                "卖方营业部": "卖方一",
+            },
+            {
+                "交易日期": "2026-06-18",
+                "证券代码": "600938",
+                "成交价": 30.0,
+                "折溢率": 0.0,
+                "成交量": 50000,
+                "成交额": 150000,
+                "买方营业部": "买方二",
+                "卖方营业部": "卖方二",
+            },
+        ]
+    )
+    ingestor._run_in_executor = AsyncMock(return_value=source_df)
+
+    result = await ingestor.fetch_and_ingest_stock_block_trade(stock_code="")
+
+    written_df = ingestor.ingestion_service.write_dataframe.await_args.args[1]
+    assert result["success"] is True
+    assert result["count"] == 2
+    assert set(written_df["stock_code"]) == {"000001.SZ", "600938.SH"}
 
 
 @pytest.mark.asyncio

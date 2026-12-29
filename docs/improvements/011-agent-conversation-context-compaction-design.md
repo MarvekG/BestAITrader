@@ -63,8 +63,11 @@ flowchart TD
     B --> C{低于触发阈值且非强制?}
     C -->|是| D[调用 Agent]
     C -->|否| E{摘要输入 + 最大输出超过窗口?}
-    E -->|是| K[停止并记录 summary_call_over_window]
+    E -->|是| O[替换超窗 ToolMessage 为固定提示并重算]
     E -->|否| F[调用摘要模型]
+    O --> P{摘要输入 + 最大输出不超过窗口?}
+    P -->|是| F
+    P -->|否| K[停止并记录 summary_call_over_window]
     F --> G{摘要调用成功?}
     G -->|否| H{原上下文不超过窗口?}
     H -->|是| I[保留原上下文继续并记录失败]
@@ -97,7 +100,7 @@ trigger_tokens = LLM_CONTEXT_WINDOW_TOKENS * trigger_ratio
 
 `0.75` 触发意味着正常请求在输入达到窗口的 75% 时开始压缩，未触发时输入通常低于 75%；压缩后允许停在触发阈值与窗口之间，但绝不超过窗口。剩余约 25% 作为模型生成、工具调用参数和估算误差的余量。本设计不预测每个模型的最大输出，也不按模型别名配置输出预留。若部署模型的默认输出能力大于窗口的 25%，应由 LiteLLM 模型配置限制输出，不能把超窗请求交给主模型。
 
-达到阈值后，在摘要调用前把摘要 prompt 追加到当前消息副本，估算一次输入 tokens。若估算输入加 `summary_output_tokens` 超过窗口，直接停止并记录 `summary_call_over_window`，不截断或替换任何消息。然后调用一次摘要模型，不做分块、分段或二次归并；摘要模型设置 `max_tokens=summary_output_tokens`，默认 `16384`。摘要成功后再估算一次仅包含 `[system prompt, 摘要]` 的主请求。若摘要使用 thinking 别名，reasoning token 也计入输出上限；出现 `finish_reason=length` 时按截断失败处理。
+达到阈值后，在摘要调用前把摘要 prompt 追加到当前消息副本，估算一次输入 tokens。若估算输入加 `summary_output_tokens` 超过窗口，先按 token 数从高到低将超窗的 `ToolMessage` 内容替换为固定提示并重算；仅替换工具结果，不改写其他消息。若替换后仍超窗或不存在可替换的工具消息，停止并记录 `summary_call_over_window`。然后调用一次摘要模型，不做分块、分段或二次归并；摘要模型设置 `max_tokens=summary_output_tokens`，默认 `16384`。摘要成功后再估算一次仅包含 `[system prompt, 摘要]` 的主请求。若摘要使用 thinking 别名，reasoning token 也计入输出上限；出现 `finish_reason=length` 时按截断失败处理。
 
 本设计不设置单 run 摘要调用总上限；普通循环只在上下文达到阈值时压缩，ASK 暂停则按恢复需要强制生成生命周期摘要。
 
@@ -125,7 +128,7 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 
 摘要调用使用当前 Agent 的模型别名，经 LiteLLM Proxy 创建不绑定工具的低温度模型，摘要模型设置 `max_tokens=LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS`。helper 不直接写数据库；它返回摘要文本、usage 响应列表和调用元数据，由调用方沿用各自 Agent 的 `workflow`、`stage`、`session_id`、`cache_lane`、`api_key_alias` 记录 `call_kind=context_compaction`。摘要输出超过上限或模型返回 `finish_reason=length` 时视为截断失败，不接受该摘要。
 
-摘要调用前已估算摘要输入加最大输出；若超窗，停止并记录 `summary_call_over_window`。摘要调用失败时保留原上下文；由于调用前已校验摘要输入和最大输出的窗口预算，原上下文可继续主调用。摘要成功后，如果 `system prompt + 摘要` 仍超过窗口，停止并记录 `compacted_context_over_budget`，不得把超窗请求发送给主模型。
+摘要调用前已估算摘要输入加最大输出；若超窗，先尝试将超窗工具输出替换为固定提示并重算，仍超窗才停止并记录 `summary_call_over_window`。摘要调用失败时保留原上下文；由于调用前已校验摘要输入和最大输出的窗口预算（或已替换超窗工具输出），原上下文可继续主调用。摘要成功后，如果 `system prompt + 摘要` 仍超过窗口，停止并记录 `compacted_context_over_budget`，不得把超窗请求发送给主模型。
 
 不计算或保存摘要输入指纹。每次模型调用前按当前完整消息列表估算；压缩后请求即使仍高于触发阈值，只要不超过窗口也照常调用主模型，不对同一 messages 做额外去重处理。
 
@@ -230,7 +233,7 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 - 摘要模型调用失败、输出为空或摘要被截断时，保留原上下文，记录失败原因和 token 估算值；只有原上下文仍在上下文窗口内时才允许继续主调用。
 - 摘要调用与 Agent 主调用使用相同 LiteLLM 路由和现有 usage log。`call_kind` 使用 `context_compaction`，与 `tool_summary` 区分。
 - 记录工作流、Agent 角色、实际 chat model 别名、触发阈值、压缩前后 token 数、压缩轮次、摘要调用数和失败次数，不记录真实 key、完整消息正文或摘要正文。
-- 如果摘要输入加最大输出已超过上下文窗口，日志标记为 `summary_call_over_window` 并停止摘要/主调用。
+- 如果摘要输入加最大输出已超过上下文窗口，先替换超窗工具输出为固定提示并重算；仍超窗时日志标记为 `summary_call_over_window` 并停止摘要/主调用。
 - 全局窗口或比例配置非法时启动失败，不进入运行期；所有运行期停止都走现有 workflow 错误处理，不把未估算或超窗请求交给 LiteLLM。
 
 错误处理按下表执行：
@@ -238,7 +241,7 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 | 情况 | 当前请求处理 | 是否继续 workflow | 记录 |
 | --- | --- | --- | --- |
 | 全局窗口/比例配置非法 | 启动失败 | 不启动 | `context_budget_invalid` |
-| 摘要输入加最大输出超上下文窗口 | 不发摘要或主模型请求 | 走失败路径 | `summary_call_over_window` |
+| 摘要输入加最大输出超上下文窗口 | 先替换超窗 `ToolMessage` 为固定提示并重算；仍超窗则不发摘要或主模型请求 | 替换后满足窗口则继续压缩；否则走失败路径 | `summary_call_over_window` |
 | 消息/工具无法序列化或估算失败 | 不发模型请求 | 走失败路径 | `token_estimation_failed` |
 | 摘要调用异常、空输出 | 保留原上下文；原上下文在窗口内则照常调用 | 可继续 | `compaction_failed`、估算值、异常类型 |
 | 摘要输出超过 `summary_output_tokens` 或 `finish_reason=length` | 丢弃截断摘要、保留原上下文；原上下文超窗则停止 | 视最终窗口决定 | `compaction_output_truncated` |

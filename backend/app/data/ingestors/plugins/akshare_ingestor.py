@@ -477,7 +477,8 @@ class AkshareIngestor(BaseIngestor):
                 return {"success": False, "data": [], "count": 0}
 
             # 列名映射
-            # AKShare 返回：代码, 名称, 最新价, 涨跌额, 涨跌幅, 买入, 卖出, 昨收, 今开, 最高, 最低, 成交量, 成交额, 时间戳
+            # AKShare 返回：代码, 名称, 最新价, 涨跌额, 涨跌幅, 买入, 卖出, 昨收, 今开,
+            # 最高, 最低, 成交量, 成交额, 时间戳
             column_rename = {
                 '代码': 'stock_code',
                 '名称': 'name',
@@ -1105,12 +1106,11 @@ class AkshareIngestor(BaseIngestor):
     async def fetch_and_ingest_stock_margin_data(self, stock_code: str) -> Optional[dict]:
         """采集单只股票融资融券明细数据。
 
-        AKShare 融资融券接口返回交易日全市场数据，不支持真正单股查询。此方法保留 ``stock_code`` 参数
-        以兼容现有调用方，但不再筛选单只股票，避免按股票循环时重复拉取同一份全市场数据。
+        AKShare 融资融券接口按交易日返回全市场数据，本方法在写入与返回前筛选目标股票。
         数据通常为 T-1 日数据（当日数据需要下一交易日才能获取）。
 
         Args:
-            stock_code: 兼容旧调用方的股票代码参数，仅用于推断交易所。
+            stock_code: 目标股票代码，用于推断交易所并筛选返回数据。
 
         Returns:
             返回字典 ``{"success": bool, "data": 数据列表, "count": 数据行数}``；异常返回 None。
@@ -1162,8 +1162,12 @@ class AkshareIngestor(BaseIngestor):
 
             df.rename(columns=column_rename, inplace=True)
 
-            # 标准化股票代码
+            # 标准化股票代码后仅保留目标股票
             df['stock_code'] = df['stock_code'].apply(lambda x: StockCodeStandardizer.standardize(x))
+            target_code = StockCodeStandardizer.standardize(stock_code)
+            df = df[df['stock_code'] == target_code].reset_index(drop=True)
+            if df.empty:
+                return {"success": True, "data": [], "count": 0}
             df['data_source'] = self.source
 
             await self.ingestion_service.write_dataframe(
@@ -1333,13 +1337,13 @@ class AkshareIngestor(BaseIngestor):
     async def fetch_and_ingest_stock_block_trade(
         self, stock_code: str, start_date: str = None, end_date: str = None
     ) -> Optional[dict]:
-        """采集全市场大宗交易数据。
+        """采集大宗交易数据。
 
-        AKShare 大宗交易每日明细接口只支持按市场类别和日期范围查询。此方法保留 ``stock_code`` 参数以兼容
-        旧调用方，但不再筛选单只股票，避免按股票循环时重复拉取同一份全市场数据。
+        AKShare 大宗交易每日明细接口按市场类别和日期范围查询。传入 ``stock_code`` 时仅写入并返回
+        目标股票的数据；为空时保留全市场采集行为。
 
         Args:
-            stock_code: 兼容旧调用方的股票代码参数；AKShare 全市场接口不使用该参数。
+            stock_code: 目标股票代码；为空时采集全市场数据。
             start_date: 开始日期，支持 YYYY-MM-DD 或 YYYYMMDD；为空时使用当天。
             end_date: 结束日期，支持 YYYY-MM-DD 或 YYYYMMDD；为空时使用开始日期。
 
@@ -1366,6 +1370,11 @@ class AkshareIngestor(BaseIngestor):
                 '卖方营业部': 'seller',
             }, inplace=True)
             df['stock_code'] = df['stock_code'].apply(StockCodeStandardizer.standardize)
+            if stock_code:
+                target_code = StockCodeStandardizer.standardize(stock_code)
+                df = df[df['stock_code'] == target_code].reset_index(drop=True)
+                if df.empty:
+                    return {"success": True, "data": [], "count": 0}
             df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.date
             for col in ['price', 'premium_rate', 'volume', 'amount']:
                 if col in df.columns:
