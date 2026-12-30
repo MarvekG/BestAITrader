@@ -177,22 +177,26 @@ def create_summary_llm(
     )
 
 
-def _rank_tool_messages_by_tokens(
+def _collect_tool_replacements(
     messages: Sequence[Any],
     *,
     model_name: str,
-) -> list[tuple[int, int, int]]:
-    """按 token 数从高到低排列可替换的 ToolMessage 及替换节省量。
+) -> list[tuple[int, int, ToolMessage]]:
+    """按从新到旧收集可替换的 ToolMessage 及替换节省量。
+
+    从最新消息向前排列候选，优先改写靠后的工具输出以保留更长的稳定前缀，
+    便于摘要请求复用前缀缓存；仅估算单条消息，避免逐条重算完整输入。
 
     Args:
         messages: 当前 LLM 循环的完整消息列表。
         model_name: 当前 Agent 使用的模型别名。
 
     Returns:
-        ``(current_tokens, saved_tokens, message_index)`` 列表，仅包含尚未替换的工具消息。
+        ``(saved_tokens, message_index, replacement_message)`` 列表，仅包含尚未替换的工具消息。
     """
-    candidates: list[tuple[int, int, int]] = []
-    for index, message in enumerate(messages):
+    candidates: list[tuple[int, int, ToolMessage]] = []
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
         if not isinstance(message, ToolMessage):
             continue
         if message.content == TOOL_OUTPUT_OMITTED_MESSAGE:
@@ -205,25 +209,68 @@ def _rank_tool_messages_by_tokens(
         ).input_tokens
         saved_tokens = max(current_tokens - replacement_tokens, 0)
         if saved_tokens > 0:
-            candidates.append((current_tokens, saved_tokens, index))
-    candidates.sort(key=lambda item: item[0], reverse=True)
+            candidates.append((saved_tokens, index, replacement))
     return candidates
 
 
+def _select_cache_friendly_tool_replacements(
+    candidates: Sequence[tuple[int, int, ToolMessage]],
+    needed_tokens: int,
+) -> list[tuple[int, int, ToolMessage]]:
+    """选择保留最长稳定前缀且尽量少替换的工具输出集合。
+
+    候选按从新到旧排列。先找到累计节省量达到目标的最早边界，保证被替换消息中
+    最早的一条尽量靠后；再仅在必要时从边界之后选择节省量最大的较新候选，
+    避免额外丢弃较新的工具结果。
+
+    Args:
+        candidates: 尚未替换的工具输出候选，按从新到旧排列。
+        needed_tokens: 至少需要节省的 token 数。
+
+    Returns:
+        本轮应替换的候选消息。
+    """
+    if needed_tokens <= 0 or not candidates:
+        return []
+    cumulative_tokens = 0
+    boundary_offset = len(candidates) - 1
+    for offset, (saved_tokens, _, _) in enumerate(candidates):
+        cumulative_tokens += saved_tokens
+        if cumulative_tokens >= needed_tokens:
+            boundary_offset = offset
+            break
+    boundary = candidates[boundary_offset]
+    selected = [boundary]
+    remaining_tokens = needed_tokens - boundary[0]
+    if remaining_tokens <= 0:
+        return selected
+    newer_candidates = sorted(
+        candidates[:boundary_offset],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    for candidate in newer_candidates:
+        selected.append(candidate)
+        remaining_tokens -= candidate[0]
+        if remaining_tokens <= 0:
+            break
+    return selected
+
+
 def _replace_oversized_tool_outputs(
-    messages: Sequence[Any],
+    messages: list[Any],
     *,
     model_name: str,
     trailing_messages: Sequence[Any],
     input_estimate: TokenEstimate,
 ) -> tuple[int, TokenEstimate | None]:
-    """将撑爆窗口的工具输出替换为固定提示。
+    """在摘要输入副本中替换撑爆窗口的工具输出。
 
-    先单独估算每条工具消息及替换后的节省量，按原 token 数从高到低批量选择，
-    避免每替换一条就重新估算完整消息列表；仅在批量替换后校准一次完整输入估算。
+    先确定尽量靠后的替换边界以保留最长稳定前缀，再分批替换必要候选；
+    每轮批量替换后校准一次完整输入估算，工作消息列表不会被调用方原列表共享。
 
     Args:
-        messages: 当前 LLM 循环的完整消息列表，工具消息会被原地改写。
+        messages: 待压缩消息的工作副本，工具消息条目会被替换为新的消息副本。
         model_name: 当前 Agent 使用的模型别名。
         trailing_messages: 摘要输入中追加在消息列表之后的消息。
         input_estimate: 替换前的摘要输入估算。
@@ -231,7 +278,7 @@ def _replace_oversized_tool_outputs(
     Returns:
         ``(替换数量, 替换后的输入估算)``；无需或无法通过替换满足窗口时估算为 None。
     """
-    candidates = _rank_tool_messages_by_tokens(messages, model_name=model_name)
+    candidates = _collect_tool_replacements(messages, model_name=model_name)
     if not candidates:
         return 0, None
 
@@ -246,21 +293,26 @@ def _replace_oversized_tool_outputs(
     if baseline.input_tokens > budget:
         return 0, None
 
+    remaining_candidates = list(candidates)
     replaced_count = 0
-    candidate_offset = 0
     updated_estimate = input_estimate
-    while updated_estimate.input_tokens > budget and candidate_offset < len(candidates):
-        projected_tokens = updated_estimate.input_tokens
-        applied_in_round = 0
-        while projected_tokens > budget and candidate_offset < len(candidates):
-            _, saved_tokens, index = candidates[candidate_offset]
-            candidate_offset += 1
-            messages[index].content = TOOL_OUTPUT_OMITTED_MESSAGE
-            replaced_count += 1
-            applied_in_round += 1
-            projected_tokens -= saved_tokens
-        if applied_in_round == 0:
+    while updated_estimate.input_tokens > budget and remaining_candidates:
+        needed_tokens = updated_estimate.input_tokens - budget
+        selected = _select_cache_friendly_tool_replacements(
+            remaining_candidates,
+            needed_tokens,
+        )
+        if not selected:
             break
+        for _, index, replacement in selected:
+            messages[index] = replacement
+            replaced_count += 1
+        selected_indices = {index for _, index, _ in selected}
+        remaining_candidates = [
+            candidate
+            for candidate in remaining_candidates
+            if candidate[1] not in selected_indices
+        ]
         updated_estimate = estimate_context_tokens(
             [*messages, *trailing_messages],
             model_name=model_name,
@@ -271,7 +323,7 @@ def _replace_oversized_tool_outputs(
 
 
 def _prepare_compaction_summary_input(
-    messages: Sequence[Any],
+    messages: list[Any],
     *,
     model_name: str,
     trailing_messages: Sequence[Any],
@@ -280,7 +332,7 @@ def _prepare_compaction_summary_input(
     """确保摘要输入满足窗口预算，必要时替换超大工具输出。
 
     Args:
-        messages: 当前 LLM 循环的完整消息列表。
+        messages: 待压缩消息的工作副本，必要时替换其中的工具消息。
         model_name: 当前 Agent 使用的模型别名。
         trailing_messages: 摘要输入中追加在消息列表之后的消息。
         input_estimate: 替换前的摘要输入估算。
@@ -386,8 +438,8 @@ async def compact_messages(
         HumanMessage(content=build_summary_prompt(), name=COMPACTION_PROMPT_NAME),
     ]
     summary_input = [*messages, *trailing_messages]
-    base_messages = list(messages)
-    system_message = _first_system_message(base_messages)
+    working_messages = list(messages)
+    system_message = _first_system_message(working_messages)
     try:
         input_estimate = estimate_context_tokens(
             summary_input,
@@ -428,7 +480,7 @@ async def compact_messages(
     original_before_tokens = before_tokens
     try:
         input_estimate, replaced_count = _prepare_compaction_summary_input(
-            messages,
+            working_messages,
             model_name=model_name,
             trailing_messages=trailing_messages,
             input_estimate=input_estimate,
@@ -443,7 +495,7 @@ async def compact_messages(
         )
     if replaced_count:
         before_tokens = input_estimate.input_tokens
-        summary_input = [*messages, *trailing_messages]
+        summary_input = [*working_messages, *trailing_messages]
         logger.warning(
             "context compaction replaced oversized tool outputs",
             extra={

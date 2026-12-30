@@ -100,7 +100,7 @@ trigger_tokens = LLM_CONTEXT_WINDOW_TOKENS * trigger_ratio
 
 `0.75` 触发意味着正常请求在输入达到窗口的 75% 时开始压缩，未触发时输入通常低于 75%；压缩后允许停在触发阈值与窗口之间，但绝不超过窗口。剩余约 25% 作为模型生成、工具调用参数和估算误差的余量。本设计不预测每个模型的最大输出，也不按模型别名配置输出预留。若部署模型的默认输出能力大于窗口的 25%，应由 LiteLLM 模型配置限制输出，不能把超窗请求交给主模型。
 
-达到阈值后，在摘要调用前把摘要 prompt 追加到当前消息副本，估算一次输入 tokens。若估算输入加 `summary_output_tokens` 超过窗口，先按 token 数从高到低将超窗的 `ToolMessage` 内容替换为固定提示并重算；仅替换工具结果，不改写其他消息。若替换后仍超窗或不存在可替换的工具消息，停止并记录 `summary_call_over_window`。然后调用一次摘要模型，不做分块、分段或二次归并；摘要模型设置 `max_tokens=summary_output_tokens`，默认 `16384`。摘要成功后再估算一次仅包含 `[system prompt, 摘要]` 的主请求。若摘要使用 thinking 别名，reasoning token 也计入输出上限；出现 `finish_reason=length` 时按截断失败处理。
+达到阈值后，在摘要调用前把摘要 prompt 追加到当前消息副本，估算一次输入 tokens。若估算输入加 `summary_output_tokens` 超过窗口，先在消息副本中从新到旧累计各 `ToolMessage` 的替换节省量，确定能满足预算且最早被替换消息尽量靠后的边界，再仅替换该边界及必要的较新工具输出并在超窗时重算；这样优先保留最长稳定前缀，同时避免无谓丢弃较新工具结果。仅替换工具结果，不改写其他消息，原消息列表在摘要成功前保持不变。若替换后仍超窗或不存在可替换的工具消息，停止并记录 `summary_call_over_window`。然后调用一次摘要模型，不做分块、分段或二次归并；摘要模型设置 `max_tokens=summary_output_tokens`，默认 `16384`。摘要成功后再估算一次仅包含 `[system prompt, 摘要]` 的主请求。若摘要使用 thinking 别名，reasoning token 也计入输出上限；出现 `finish_reason=length` 时按截断失败处理。
 
 本设计不设置单 run 摘要调用总上限；普通循环只在上下文达到阈值时压缩，ASK 暂停则按恢复需要强制生成生命周期摘要。
 
@@ -118,17 +118,17 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 
 ### 4.2 摘要调用与滚动更新
 
-在每次 Agent LLM 调用之前检查上下文。达到触发阈值时，直接取当前 LLM 循环的完整 `messages` 列表（包括校验、重试和流程控制反馈），末尾 append 一条摘要 `HumanMessage`，调用一次摘要模型。摘要输入就是当前消息列表本身：不重排、不分块、不单独计算输入预算。
+在每次 Agent LLM 调用之前检查上下文。达到触发阈值时，直接取当前 LLM 循环的完整 `messages` 列表（包括校验、重试和流程控制反馈）的副本，末尾 append 一条摘要 `HumanMessage`，调用一次摘要模型。摘要输入不重排、不分块、不单独计算输入预算；仅在超窗时替换副本中的工具输出。
 
 摘要成功后，主请求的消息列表严格替换为 `[system prompt, 摘要]`；包括当前输入和控制反馈在内的所有旧消息都已纳入摘要，不再单独保留。压缩后新产生的 AI 工具调用、`ToolMessage` 和用户输入继续 append 到摘要之后，下一次压缩重复同样动作。
 
-摘要调用不截断、替换或重排任何输入消息。摘要输入加最大输出超过窗口时直接失败，避免前缀缓存和工具周期内容被修改。
+摘要调用不在原消息列表上原地截断、替换或重排。摘要输入加最大输出超过窗口时，仅在摘要输入副本中替换超窗工具输出：先把替换边界尽量后移以保留更长的前缀缓存，再只替换满足预算所必需的较新工具输出；仍不足时直接失败。摘要失败时原上下文保持不变。
 
 不能直接复用 `summarize_tool_output()`：它只面向 `search_news`、输入会截断到 120,000 字符，失败时返回截断文本且没有成功状态。
 
 摘要调用使用当前 Agent 的模型别名，经 LiteLLM Proxy 创建不绑定工具的低温度模型，摘要模型设置 `max_tokens=LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS`。helper 不直接写数据库；它返回摘要文本、usage 响应列表和调用元数据，由调用方沿用各自 Agent 的 `workflow`、`stage`、`session_id`、`cache_lane`、`api_key_alias` 记录 `call_kind=context_compaction`。摘要输出超过上限或模型返回 `finish_reason=length` 时视为截断失败，不接受该摘要。
 
-摘要调用前已估算摘要输入加最大输出；若超窗，先尝试将超窗工具输出替换为固定提示并重算，仍超窗才停止并记录 `summary_call_over_window`。摘要调用失败时保留原上下文；由于调用前已校验摘要输入和最大输出的窗口预算（或已替换超窗工具输出），原上下文可继续主调用。摘要成功后，如果 `system prompt + 摘要` 仍超过窗口，停止并记录 `compacted_context_over_budget`，不得把超窗请求发送给主模型。
+摘要调用前已估算摘要输入加最大输出；若超窗，先在摘要输入副本中按缓存友好顺序将超窗工具输出替换为固定提示并重算，仍超窗才停止并记录 `summary_call_over_window`。摘要调用失败时保留原上下文；由于调用前已校验摘要输入和最大输出的窗口预算（或已替换超窗工具输出），原上下文可继续主调用。摘要成功后，如果 `system prompt + 摘要` 仍超过窗口，停止并记录 `compacted_context_over_budget`，不得把超窗请求发送给主模型。
 
 不计算或保存摘要输入指纹。每次模型调用前按当前完整消息列表估算；压缩后请求即使仍高于触发阈值，只要不超过窗口也照常调用主模型，不对同一 messages 做额外去重处理。
 
@@ -269,7 +269,7 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 具体 fake-LLM 场景：
 
 1. 不到 trigger 时只调用 Agent 一次，不调用摘要模型；刚超过 trigger 时压缩动作完成后的第一次请求只包含唯一 system prompt 和摘要，不包含触发压缩时的当前输入或任何旧消息，估算值不超过 `LLM_CONTEXT_WINDOW_TOKENS`。
-2. 多工具并行调用形成的 AIMessage/ToolMessage 组不会拆开；摘要输入包含完整工具结果；摘要概括与后续决策相关的结果，不要求逐项复述所有工具调用。
+2. 多工具并行调用形成的 AIMessage/ToolMessage 组不会拆开；摘要输入默认包含完整工具结果，仅在超窗时按缓存友好顺序将部分工具输出替换为固定提示；摘要概括与后续决策相关的结果，不要求逐项复述所有工具调用。
 3. 压缩后第一次主请求没有原始 ToolMessage、计划卡、批准计划、计划阶段对话、静态/运行时上下文或最近交互；唯一 system prompt 逐字保留；摘要以历史消息形式插入，不进入 SystemMessage；JSON/Markdown 最终校验、invalid-tool retry 和 no-tools final 调用同样执行窗口检查。压缩检查时已有的重试/收束指令进入摘要；压缩后新产生的反馈作为新消息追加，留待下一次压缩。
 4. 摘要调用异常、空输出、摘要输入加最大输出超窗、摘要后 `system + 摘要 + tools` 超窗、token 估算失败、全局窗口配置非法分别命中指定回退/失败路径，验证摘要输入超窗或主请求超窗时 Agent fake 没有收到调用。
 5. 全局窗口更换为较小值、窗口配置非法、`reasoning_content`/`additional_kwargs` 很大、消息无法转字符串时覆盖估算失败。
@@ -278,7 +278,7 @@ LLM_CONTEXT_COMPACTION_SUMMARY_OUTPUT_TOKENS=16384
 8. queued input、工具结果、完成/失败状态转换保持现有 checkpoint 行为；摘要不进入 checkpoint。Usage 记录带对的 workflow/stage/call_kind/cache_lane/api_key_alias 和实际模型别名。压缩 helper 使用注入的 fake summary LLM，不访问数据库、不直接写 usage，由调用方记录。所有测试使用 fake LLM/工具，不访问真实服务。
 9. 摘要返回 `finish_reason=length` 或超过 `summary_output_tokens` 时不被采用；ASK 暂停摘要失败按 5.3 处理。
 10. 压缩完成后新产生的 AI 工具调用、工具结果和之后到达的用户输入追加在摘要之后；压缩检查时已存在的重试/收束指令进入摘要，不再单独追加。下一次压缩再把新消息并入摘要，不保留旧摘要消息或原始历史。触发压缩时已存在的当前输入不再单独保留。
-11. 获得可用摘要输出时，`estimate_context_tokens()` 恰调用两次：摘要调用前一次、摘要输出后一次；未触发时只调用一次。摘要输入加最大输出超窗时不调用摘要模型，也不修改任何原消息。
+11. 未触发工具输出替换并获得可用摘要输出时，`estimate_context_tokens()` 恰调用两次：摘要调用前一次、摘要输出后一次；未触发压缩时只调用一次；发生工具输出替换时额外估算单条工具消息及每轮替换后的完整输入。摘要输入加最大输出超窗且无法替换到窗口内时不调用摘要模型，也不修改任何原消息；摘要过程不修改原消息，只有成功应用压缩时才替换为 `[system prompt, 摘要]`。
 
 ## 9. 实施顺序
 

@@ -2,6 +2,7 @@ import pytest
 from app.ai.agentic import context_compaction as context_compaction_module
 from app.ai.agentic.context_compaction import (
     SUMMARY_STATUS_COMPACTED,
+    SUMMARY_STATUS_COMPACTION_FAILED,
     SUMMARY_STATUS_NOT_TRIGGERED,
     SUMMARY_STATUS_OUTPUT_TRUNCATED,
     SUMMARY_STATUS_SUMMARY_CALL_OVER_WINDOW,
@@ -175,9 +176,10 @@ async def test_compaction_summarizes_feedback_and_keeps_only_system_and_summary(
 
 @pytest.mark.asyncio
 async def test_summary_input_over_window_replaces_tool_output_then_compacts(monkeypatch):
-    """工具输出撑爆摘要窗口时先替换为固定提示，再继续压缩流程。"""
+    """工具输出撑爆摘要窗口时仅在摘要输入副本中替换为固定提示。"""
     _configure(monkeypatch, window=5000, ratio=0.1, output=500)
-    current_tool = ToolMessage(tool_call_id="current-call", content=_long_text(30000))
+    original_content = _long_text(30000)
+    current_tool = ToolMessage(tool_call_id="current-call", content=original_content)
     messages = [
         SystemMessage(content="system"),
         AIMessage(
@@ -198,22 +200,24 @@ async def test_summary_input_over_window_replaces_tool_output_then_compacts(monk
     assert outcome.status == SUMMARY_STATUS_COMPACTED
     assert len(summary.calls) == 1
     assert messages[-1] is current_tool
-    assert current_tool.content == TOOL_OUTPUT_OMITTED_MESSAGE
+    assert current_tool.content == original_content
     summary_input = summary.calls[0]
     assert any(
         getattr(message, "content", None) == TOOL_OUTPUT_OMITTED_MESSAGE
         for message in summary_input
     )
-    assert all(_long_text(30000) not in str(getattr(message, "content", "")) for message in summary_input)
+    assert all(original_content not in str(getattr(message, "content", "")) for message in summary_input)
     assert apply_compaction_outcome(messages, outcome) is True
 
 
 @pytest.mark.asyncio
 async def test_summary_input_over_window_replaces_multiple_tool_outputs_until_fit(monkeypatch):
-    """单个工具输出替换后仍超窗时，继续替换下一个直到满足窗口预算。"""
+    """单个工具输出替换后仍超窗时，继续从新到旧替换直到满足窗口预算。"""
     _configure(monkeypatch, window=5000, ratio=0.1, output=500)
-    first_tool = ToolMessage(tool_call_id="first-call", content=_long_text(24000))
-    second_tool = ToolMessage(tool_call_id="second-call", content=_long_text(24000))
+    first_content = _long_text(24000)
+    second_content = _long_text(24000)
+    first_tool = ToolMessage(tool_call_id="first-call", content=first_content)
+    second_tool = ToolMessage(tool_call_id="second-call", content=second_content)
     messages = [
         SystemMessage(content="system"),
         AIMessage(
@@ -237,9 +241,126 @@ async def test_summary_input_over_window_replaces_multiple_tool_outputs_until_fi
 
     assert outcome.status == SUMMARY_STATUS_COMPACTED
     assert len(summary.calls) == 1
-    assert first_tool.content == TOOL_OUTPUT_OMITTED_MESSAGE
-    assert second_tool.content == TOOL_OUTPUT_OMITTED_MESSAGE
+    summary_tools = [message for message in summary.calls[0] if isinstance(message, ToolMessage)]
+    assert [message.content for message in summary_tools] == [
+        TOOL_OUTPUT_OMITTED_MESSAGE,
+        TOOL_OUTPUT_OMITTED_MESSAGE,
+    ]
+    assert first_tool.content == first_content
+    assert second_tool.content == second_content
     assert apply_compaction_outcome(messages, outcome) is True
+
+
+@pytest.mark.asyncio
+async def test_summary_input_over_window_prefers_replacing_newest_tool_output(monkeypatch):
+    """替换最新工具输出即可满足预算时，保留更早工具输出以维持最长缓存前缀。"""
+    _configure(monkeypatch, window=5000, ratio=0.1, output=500)
+    old_content = _long_text(12000)
+    latest_content = _long_text(30000)
+    old_tool = ToolMessage(tool_call_id="old-call", content=old_content)
+    latest_tool = ToolMessage(tool_call_id="latest-call", content=latest_content)
+    messages = [
+        SystemMessage(content="system"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "old_tool", "args": {}, "id": "old-call"},
+                {"name": "latest_tool", "args": {}, "id": "latest-call"},
+            ],
+        ),
+        old_tool,
+        latest_tool,
+    ]
+    summary = FakeSummaryModel()
+
+    outcome = await compact_messages(
+        messages,
+        model_name="fake-model",
+        agent_name="test",
+        summary_llm=summary,
+    )
+
+    assert outcome.status == SUMMARY_STATUS_COMPACTED
+    summary_tools = [message for message in summary.calls[0] if isinstance(message, ToolMessage)]
+    assert [(message.tool_call_id, message.content) for message in summary_tools] == [
+        ("old-call", old_content),
+        ("latest-call", TOOL_OUTPUT_OMITTED_MESSAGE),
+    ]
+    assert old_tool.content == old_content
+    assert latest_tool.content == latest_content
+    assert apply_compaction_outcome(messages, outcome) is True
+
+
+@pytest.mark.asyncio
+async def test_summary_input_over_window_skips_newer_tool_output_not_needed_for_budget(monkeypatch):
+    """较早的大工具输出已足够满足预算时，不额外替换较新的小工具输出。"""
+    _configure(monkeypatch, window=5000, ratio=0.1, output=500)
+    old_content = _long_text(30000)
+    latest_content = _long_text(1000)
+    old_tool = ToolMessage(tool_call_id="old-call", content=old_content)
+    latest_tool = ToolMessage(tool_call_id="latest-call", content=latest_content)
+    messages = [
+        SystemMessage(content="system"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "old_tool", "args": {}, "id": "old-call"},
+                {"name": "latest_tool", "args": {}, "id": "latest-call"},
+            ],
+        ),
+        old_tool,
+        latest_tool,
+    ]
+    summary = FakeSummaryModel()
+
+    outcome = await compact_messages(
+        messages,
+        model_name="fake-model",
+        agent_name="test",
+        summary_llm=summary,
+    )
+
+    assert outcome.status == SUMMARY_STATUS_COMPACTED
+    summary_tools = [message for message in summary.calls[0] if isinstance(message, ToolMessage)]
+    assert [(message.tool_call_id, message.content) for message in summary_tools] == [
+        ("old-call", TOOL_OUTPUT_OMITTED_MESSAGE),
+        ("latest-call", latest_content),
+    ]
+    assert old_tool.content == old_content
+    assert latest_tool.content == latest_content
+    assert apply_compaction_outcome(messages, outcome) is True
+
+
+@pytest.mark.asyncio
+async def test_summary_failure_keeps_original_messages_after_tool_replacement(monkeypatch):
+    """摘要失败时原消息列表保持原样，不保留摘要输入副本中的工具替换。"""
+    _configure(monkeypatch, window=5000, ratio=0.1, output=500)
+    original_content = _long_text(30000)
+    current_tool = ToolMessage(tool_call_id="current-call", content=original_content)
+    messages = [
+        SystemMessage(content="system"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "search_news", "args": {}, "id": "current-call"}],
+        ),
+        current_tool,
+    ]
+    summary = FakeSummaryModel(content="")
+
+    outcome = await compact_and_apply(
+        messages,
+        model_name="fake-model",
+        agent_name="test",
+        summary_llm=summary,
+    )
+
+    assert outcome.status == SUMMARY_STATUS_COMPACTION_FAILED
+    assert messages[-1] is current_tool
+    assert current_tool.content == original_content
+    assert any(
+        getattr(message, "content", None) == TOOL_OUTPUT_OMITTED_MESSAGE
+        for message in summary.calls[0]
+    )
 
 
 @pytest.mark.asyncio
